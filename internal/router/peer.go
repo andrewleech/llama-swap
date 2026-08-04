@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -24,10 +25,23 @@ type peerMember struct {
 	apiKey       string
 }
 
+// peerPattern is a peer model entry that contains glob metacharacters (* or ?).
+// The raw pattern is compiled to an anchored regexp and matched against the
+// requested model id when no exact model entry is found.
+type peerPattern struct {
+	raw    string
+	re     *regexp.Regexp
+	member *peerMember
+}
+
 type Peer struct {
 	cfg    config.Config
 	logger *logmon.Monitor
 	peers  map[string]*peerMember
+	// patterns holds glob entries, sorted most-specific-first so that a more
+	// precise pattern always wins over a broader one (e.g. "claude-opus-*"
+	// before "claude-*"). Consulted only after an exact lookup in peers misses.
+	patterns []peerPattern
 
 	shutdownCtx  context.Context
 	shutdownFn   context.CancelFunc
@@ -35,9 +49,44 @@ type Peer struct {
 	inflight     sync.WaitGroup
 }
 
+// isGlobPattern reports whether s contains glob metacharacters that make it a
+// wildcard model entry rather than an exact model id.
+func isGlobPattern(s string) bool {
+	return strings.ContainsAny(s, "*?")
+}
+
+// compileGlob translates a shell-style glob (only * and ? are special) into an
+// anchored regexp. Unlike path.Match, * spans any character including '/', so
+// patterns match slash-containing model ids such as "author/model-*".
+func compileGlob(pattern string) (*regexp.Regexp, error) {
+	var b strings.Builder
+	b.WriteByte('^')
+	for _, r := range pattern {
+		switch r {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteByte('.')
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	b.WriteByte('$')
+	return regexp.Compile(b.String())
+}
+
+// wildcardCount counts glob metacharacters in a pattern; fewer means more
+// specific. Used to order patterns so precise ones match before broad ones.
+func wildcardCount(s string) int {
+	return strings.Count(s, "*") + strings.Count(s, "?")
+}
+
 func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 	peers := cfg.Peers
 	modelMap := make(map[string]*peerMember)
+
+	var patterns []peerPattern
+	seenPatterns := make(map[string]struct{})
 
 	peerIDs := make([]string, 0, len(peers))
 	for peerID := range peers {
@@ -94,6 +143,20 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 		}
 
 		for _, modelID := range peer.Models {
+			if isGlobPattern(modelID) {
+				if _, found := seenPatterns[modelID]; found {
+					logger.Warnf("peer %s: pattern %s already mapped to another peer, skipping", peerID, modelID)
+					continue
+				}
+				re, err := compileGlob(modelID)
+				if err != nil {
+					logger.Warnf("peer %s: invalid model pattern %q, skipping: %v", peerID, modelID, err)
+					continue
+				}
+				seenPatterns[modelID] = struct{}{}
+				patterns = append(patterns, peerPattern{raw: modelID, re: re, member: pp})
+				continue
+			}
 			if _, found := modelMap[modelID]; found {
 				logger.Warnf("peer %s: model %s already mapped to another peer, skipping", peerID, modelID)
 				continue
@@ -102,20 +165,45 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 		}
 	}
 
+	// Order patterns most-specific-first: fewer wildcards win, then longer raw
+	// patterns. Stable sort preserves the sorted-peerID insertion order on ties,
+	// so matching is deterministic regardless of Go's map iteration order.
+	sort.SliceStable(patterns, func(i, j int) bool {
+		wi, wj := wildcardCount(patterns[i].raw), wildcardCount(patterns[j].raw)
+		if wi != wj {
+			return wi < wj
+		}
+		return len(patterns[i].raw) > len(patterns[j].raw)
+	})
+
 	shutdownCtx, shutdownFn := context.WithCancel(context.Background())
 
 	return &Peer{
 		cfg:         cfg,
 		logger:      logger,
 		peers:       modelMap,
+		patterns:    patterns,
 		shutdownCtx: shutdownCtx,
 		shutdownFn:  shutdownFn,
 	}, nil
 }
 
+// matchPattern returns the peer member for the first glob pattern that matches
+// model, or nil when none match. Patterns are pre-sorted most-specific-first.
+func (r *Peer) matchPattern(model string) *peerMember {
+	for i := range r.patterns {
+		if r.patterns[i].re.MatchString(model) {
+			return r.patterns[i].member
+		}
+	}
+	return nil
+}
+
 func (r *Peer) Handles(model string) bool {
-	_, ok := r.peers[model]
-	return ok
+	if _, ok := r.peers[model]; ok {
+		return true
+	}
+	return r.matchPattern(model) != nil
 }
 
 func (r *Peer) Shutdown(timeout time.Duration) error {
@@ -160,6 +248,10 @@ func (r *Peer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	pp, found := r.peers[data.ModelID]
+	if !found {
+		pp = r.matchPattern(data.ModelID)
+		found = pp != nil
+	}
 	if !found {
 		r.logger.Warnf("peer model not found: %s", data.ModelID)
 		shared.SendError(w, req, ErrNoPeerModelFound)

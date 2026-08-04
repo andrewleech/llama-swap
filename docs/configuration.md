@@ -569,10 +569,18 @@ peers:
     proxy: http://192.168.1.23
     # models: a list of models served by the peer
     # - required
+    # - an entry may be a glob pattern using * (matches any run of characters,
+    #   including "/") and ? (matches exactly one character). Patterns match the
+    #   requested model id, e.g. "claude-*" forwards every claude-* model to this
+    #   peer without listing each one.
+    # - exact model ids always take precedence over patterns; among patterns the
+    #   most specific (fewest wildcards, then longest) is chosen. Local models
+    #   still take precedence over all peer entries.
     models:
       - model_a
       - model_b
       - embeddings/model_c
+      - "provider/*"    # glob: forward any provider/* model to this peer
   openrouter:
     proxy: https://openrouter.ai/api
     # apiKey: a string key to be injected into the request

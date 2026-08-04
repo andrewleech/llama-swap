@@ -562,6 +562,190 @@ func TestPeer_ServeHTTP_ContextOverridesBodyModel(t *testing.T) {
 	}
 }
 
+func TestNewPeer_WildcardPattern(t *testing.T) {
+	proxyURL, _ := url.Parse("http://peer1.example.com:8080")
+	peers := config.PeerDictionaryConfig{
+		"anthropic": config.PeerConfig{
+			Proxy:    "http://peer1.example.com:8080",
+			ProxyURL: proxyURL,
+			Models:   []string{"claude-*", "gpt-4o"},
+		},
+	}
+
+	pr, err := NewPeer(config.Config{Peers: peers}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact entries land in the map; glob entries land in patterns.
+	if len(pr.peers) != 1 {
+		t.Fatalf("expected 1 exact entry, got %d", len(pr.peers))
+	}
+	if _, ok := pr.peers["gpt-4o"]; !ok {
+		t.Error("expected exact model gpt-4o in peers map")
+	}
+	if _, ok := pr.peers["claude-*"]; ok {
+		t.Error("glob pattern must not be stored as an exact model")
+	}
+	if len(pr.patterns) != 1 {
+		t.Fatalf("expected 1 pattern, got %d", len(pr.patterns))
+	}
+	if pr.patterns[0].raw != "claude-*" {
+		t.Errorf("expected pattern claude-*, got %q", pr.patterns[0].raw)
+	}
+}
+
+func TestPeer_Handles_Wildcard(t *testing.T) {
+	proxyURL, _ := url.Parse("http://peer1.example.com:8080")
+	peers := config.PeerDictionaryConfig{
+		"anthropic": config.PeerConfig{
+			Proxy:    "http://peer1.example.com:8080",
+			ProxyURL: proxyURL,
+			Models:   []string{"claude-*", "author/model-?"},
+		},
+	}
+
+	pr, err := NewPeer(config.Config{Peers: peers}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]bool{
+		"claude-opus-4-8": true,  // * matches
+		"claude-sonnet-5": true,  // * matches
+		"claude-":         true,  // * matches empty
+		"gpt-4o":          false, // no pattern
+		"xclaude-opus":    false, // anchored: must start with claude-
+		"author/model-1":  true,  // ? matches single char, spans across name
+		"author/model-":   false, // ? requires exactly one char
+		"author/model-12": false, // ? matches exactly one char
+	}
+	for model, want := range cases {
+		if got := pr.Handles(model); got != want {
+			t.Errorf("Handles(%q) = %v, want %v", model, got, want)
+		}
+	}
+}
+
+func TestPeer_ServeHTTP_WildcardRouting(t *testing.T) {
+	var receivedPath, receivedAuth string
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		receivedAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	}))
+	defer testServer.Close()
+
+	proxyURL, _ := url.Parse(testServer.URL)
+	peers := config.PeerDictionaryConfig{
+		"anthropic": config.PeerConfig{
+			Proxy:    testServer.URL,
+			ProxyURL: proxyURL,
+			// No ApiKey: client headers must pass through verbatim.
+			Models: []string{"claude-*"},
+		},
+	}
+
+	pr, err := NewPeer(config.Config{Peers: peers}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := strings.NewReader(`{"model":"claude-opus-5","prompt":"hi"}`)
+	req := httptest.NewRequest("POST", "/v1/messages", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-supplied-key")
+	w := httptest.NewRecorder()
+
+	pr.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if receivedPath != "/v1/messages" {
+		t.Errorf("expected path /v1/messages preserved, got %q", receivedPath)
+	}
+	if receivedAuth != "Bearer client-supplied-key" {
+		t.Errorf("expected client auth forwarded verbatim, got %q", receivedAuth)
+	}
+}
+
+func TestPeer_ServeHTTP_WildcardSpecificityOrder(t *testing.T) {
+	specific := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("specific"))
+	}))
+	defer specific.Close()
+	broad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("broad"))
+	}))
+	defer broad.Close()
+
+	specificURL, _ := url.Parse(specific.URL)
+	broadURL, _ := url.Parse(broad.URL)
+	peers := config.PeerDictionaryConfig{
+		"broad-peer": config.PeerConfig{
+			Proxy:    broad.URL,
+			ProxyURL: broadURL,
+			Models:   []string{"claude-*"},
+		},
+		"specific-peer": config.PeerConfig{
+			Proxy:    specific.URL,
+			ProxyURL: specificURL,
+			Models:   []string{"claude-opus-*"},
+		},
+	}
+
+	pr, err := NewPeer(config.Config{Peers: peers}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serve := func(model string) string {
+		req := httptest.NewRequest("POST", "/v1/messages", nil)
+		*req = *req.WithContext(shared.SetContext(req.Context(), shared.ReqContextData{Model: model, ModelID: model}))
+		w := httptest.NewRecorder()
+		pr.ServeHTTP(w, req)
+		return w.Body.String()
+	}
+
+	if got := serve("claude-opus-4-8"); got != "specific" {
+		t.Errorf("claude-opus-4-8: expected most-specific pattern to win (specific), got %q", got)
+	}
+	if got := serve("claude-sonnet-5"); got != "broad" {
+		t.Errorf("claude-sonnet-5: expected broad pattern, got %q", got)
+	}
+}
+
+func TestNewPeer_DuplicatePattern(t *testing.T) {
+	proxyURL1, _ := url.Parse("http://peer1.example.com:8080")
+	proxyURL2, _ := url.Parse("http://peer2.example.com:8080")
+	peers := config.PeerDictionaryConfig{
+		"alpha-peer": config.PeerConfig{
+			Proxy:    "http://peer1.example.com:8080",
+			ProxyURL: proxyURL1,
+			Models:   []string{"claude-*"},
+		},
+		"beta-peer": config.PeerConfig{
+			Proxy:    "http://peer2.example.com:8080",
+			ProxyURL: proxyURL2,
+			Models:   []string{"claude-*"},
+		},
+	}
+
+	pr, err := NewPeer(config.Config{Peers: peers}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.patterns) != 1 {
+		t.Fatalf("expected 1 pattern for duplicate glob, got %d", len(pr.patterns))
+	}
+	// alpha-peer sorts before beta-peer, so it wins the duplicate.
+	if pr.patterns[0].member.peerID != "alpha-peer" {
+		t.Errorf("expected alpha-peer to own the duplicate pattern, got %q", pr.patterns[0].member.peerID)
+	}
+}
+
 func TestNewPeer_CustomTimeouts(t *testing.T) {
 	proxyURL, _ := url.Parse("http://localhost:8080")
 	peers := config.PeerDictionaryConfig{
