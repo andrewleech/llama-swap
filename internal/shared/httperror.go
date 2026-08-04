@@ -61,3 +61,33 @@ func (e ConcurrencyLimitError) message() string {
 	}
 	return "Too many requests"
 }
+
+// CannotFitError is an HTTPError for a 503 returned when a model cannot be made
+// to fit in GPU memory even after evicting every managed model the router can
+// (the shortfall is held by external processes, or the footprint exceeds
+// capacity). It carries a 5s Retry-After since the transient case (memory in
+// use elsewhere) may clear.
+type CannotFitError struct {
+	Message string
+}
+
+func (e CannotFitError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return "model cannot fit in available GPU memory"
+}
+
+func (e CannotFitError) StatusCode() int { return http.StatusServiceUnavailable }
+
+func (e CannotFitError) Header() http.Header {
+	h := http.Header{}
+	h.Set("Content-Type", "application/json")
+	h.Set("Retry-After", "5")
+	return h
+}
+
+func (e CannotFitError) Body() []byte {
+	b, _ := json.Marshal(map[string]string{"error": e.Error()})
+	return b
+}

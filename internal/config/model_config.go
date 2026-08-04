@@ -130,6 +130,12 @@ type ModelConfig struct {
 	// Limit concurrency of HTTP requests to process
 	ConcurrencyLimit int `yaml:"concurrencyLimit"`
 
+	// Resources declares the model's GPU footprint, used by the "vram" router
+	// mode to decide whether the model can be co-resident with others or which
+	// least-recently-used models to evict to make room. Optional; a model with
+	// no resources declared is treated as needing exclusive use of the GPUs.
+	Resources ResourceConfig `yaml:"resources"`
+
 	// Model filters see issue #174
 	Filters ModelFilters `yaml:"filters"`
 
@@ -152,6 +158,28 @@ type ModelConfig struct {
 
 	// Copy of HealthCheckTimeout from global config
 	HealthCheckTimeout int `yaml:"healthCheckTimeout"`
+}
+
+// ResourceConfig declares a model's GPU footprint for the "vram" router mode.
+//
+//   - Devices lists the physical GPU indices (nvidia-smi order) the model
+//     occupies. A single index means single-card; multiple means the model
+//     splits across those cards.
+//   - VRAMMiB is the model's TOTAL resident footprint across Devices; the vram
+//     planner assumes it is spread evenly across them.
+//
+// Both must be set for a model to be "managed". A model missing either is
+// treated as opaque: it runs alone (evicts everything, and is evicted by
+// anything), preserving the exclusive-group behaviour for undeclared models.
+type ResourceConfig struct {
+	Devices []int `yaml:"devices"`
+	VRAMMiB int   `yaml:"vramMiB"`
+}
+
+// Managed reports whether the model declared enough to participate in
+// vram-based fit/eviction decisions.
+func (r ResourceConfig) Managed() bool {
+	return r.VRAMMiB > 0 && len(r.Devices) > 0
 }
 
 func (m *ModelConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {

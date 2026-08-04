@@ -43,6 +43,27 @@ type Swapper interface {
 	OnSwapStart(target string, running []string)
 }
 
+// RunningModel is the runtime state of one resident (or committed-to) model,
+// handed to a StatefulSwapper so eviction can be recency- and load-aware.
+type RunningModel struct {
+	ID       string
+	InFlight int
+	LastUsed time.Time
+}
+
+// StatefulSwapper is an optional richer Swapper. When a planner implements it,
+// the scheduler calls EvictionForState — passing per-model inflight and
+// last-used so the planner can prefer idle, least-recently-used victims —
+// instead of EvictionFor. A non-nil error means the target cannot be made to
+// fit (e.g. its footprint exceeds capacity); the scheduler rejects the request
+// with that error rather than queueing it forever. Returning a busy model in
+// the evict set is allowed: the scheduler queues the request until that model
+// drains, exactly as it does for any other eviction of an in-flight process.
+type StatefulSwapper interface {
+	Swapper
+	EvictionForState(target string, running []RunningModel) (evict []string, err error)
+}
+
 // Scheduler decides what happens to each event the router's run loop receives.
 // All methods run on that single run-loop goroutine, so implementations need no
 // internal locking for their own state.

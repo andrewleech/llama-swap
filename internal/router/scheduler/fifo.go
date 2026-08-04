@@ -43,7 +43,24 @@ type FIFO struct {
 	active   map[string]*activeSwap
 	reserved map[string]int
 	inFlight map[string]int
+	lastUsed map[string]time.Time
 	queued   []HandlerReq
+}
+
+// eviction asks the planner which running models to evict so target can serve.
+// A StatefulSwapper additionally receives each running model's inflight count
+// and last-used time, and may return an error meaning target cannot fit; the
+// caller must reject the request with it. A plain Swapper never errors.
+func (s *FIFO) eviction(target string, running []string) ([]string, error) {
+	ss, ok := s.planner.(StatefulSwapper)
+	if !ok {
+		return s.planner.EvictionFor(target, running), nil
+	}
+	infos := make([]RunningModel, 0, len(running))
+	for _, id := range running {
+		infos = append(infos, RunningModel{ID: id, InFlight: s.inFlight[id], LastUsed: s.lastUsed[id]})
+	}
+	return ss.EvictionForState(target, infos)
 }
 
 // NewFIFO builds a FIFO scheduler. Per-model concurrency limits are derived
@@ -69,6 +86,7 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 		active:   make(map[string]*activeSwap),
 		reserved: make(map[string]int),
 		inFlight: make(map[string]int),
+		lastUsed: make(map[string]time.Time),
 	}
 }
 
@@ -112,7 +130,14 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	}
 
 	running := s.runningSet(req.Model)
-	evict := s.planner.EvictionFor(req.Model, running)
+	evict, evErr := s.eviction(req.Model, running)
+	if evErr != nil {
+		// The planner says target cannot be made to fit at all (e.g. footprint
+		// exceeds capacity). Reject rather than queue forever.
+		s.logger.Debugf("%s: rejecting request for model %s: %v", s.name, req.Model, evErr)
+		s.grantError(req, evErr)
+		return
+	}
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
@@ -290,6 +315,7 @@ func (s *FIFO) grantHandler(req HandlerReq, modelID string) {
 
 	if s.effects.GrantServe(req, modelID) {
 		s.inFlight[modelID]++
+		s.lastUsed[modelID] = time.Now()
 	} else {
 		s.release(modelID)
 	}
@@ -419,7 +445,12 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		running := s.runningSet(req.Model)
-		evict := s.planner.EvictionFor(req.Model, running)
+		evict, evErr := s.eviction(req.Model, running)
+		if evErr != nil {
+			s.logger.Debugf("%s: rejecting queued request for model %s: %v", s.name, req.Model, evErr)
+			s.grantError(req, evErr)
+			continue
+		}
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
 			s.grantHandler(req, req.Model)

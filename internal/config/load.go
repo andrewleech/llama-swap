@@ -340,8 +340,11 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			config.Matrix = rs.Matrix
 		case "group", "":
 			config.Groups = rs.Groups
+		case "vram":
+			// vram mode derives fit/eviction from each model's `resources:`
+			// block and a live GPU probe; it needs no extra settings section.
 		default:
-			return Config{}, fmt.Errorf("routing.router.use: unknown router %q (valid: group, matrix)", config.Routing.Router.Use)
+			return Config{}, fmt.Errorf("routing.router.use: unknown router %q (valid: group, matrix, vram)", config.Routing.Router.Use)
 		}
 	}
 

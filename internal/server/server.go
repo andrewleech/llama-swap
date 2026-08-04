@@ -130,6 +130,11 @@ func New(cfg config.Config, muxlog *logmon.Monitor, proxylog *logmon.Monitor, up
 		if err != nil {
 			return nil, fmt.Errorf("creating matrix router: %w", err)
 		}
+	case "vram":
+		local, err = router.NewVRAM(cfg, proxylog, upstreamlog)
+		if err != nil {
+			return nil, fmt.Errorf("creating vram router: %w", err)
+		}
 	default: // "group"
 		local, err = router.NewGroup(cfg, proxylog, upstreamlog)
 		if err != nil {
