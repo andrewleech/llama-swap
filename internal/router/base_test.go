@@ -345,6 +345,35 @@ func TestBaseRouter_OnDemandStart(t *testing.T) {
 	}
 }
 
+func TestBaseRouter_OnDemandStart_RestartsStoppingTarget(t *testing.T) {
+	// A request that arrives while the target is mid-teardown (StateStopping —
+	// e.g. an explicit unload or the tail of a ttl idle-stop racing the request)
+	// must wait for the stop to finish and then start the model fresh, serving
+	// 200, rather than WaitReady-ing the dying process and returning the error a
+	// caller sees as a 502.
+	a := newFakeProcess("a")
+	a.autoReady = true
+	a.setState(process.StateStopping)
+
+	b := newTestBase(t, map[string]process.Process{"a": a}, &stubPlanner{})
+
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, newRequest("a"))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%q (request during teardown should restart+serve, not error)", w.Code, w.Body.String())
+	}
+	if got := a.stopCalls.Load(); got < 1 {
+		t.Errorf("stopCalls=%d want >=1 (should wait for the in-progress stop to finish)", got)
+	}
+	if got := a.runCalls.Load(); got != 1 {
+		t.Errorf("runCalls=%d want 1 (should restart after the stop completes)", got)
+	}
+	if got := a.serveCalls.Load(); got != 1 {
+		t.Errorf("serveCalls=%d want 1", got)
+	}
+}
+
 func TestBaseRouter_ContextCancel(t *testing.T) {
 	a := newFakeProcess("a")
 	// autoReady=false so swap parks forever until we mark ready.

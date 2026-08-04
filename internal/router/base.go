@@ -256,6 +256,18 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 	wg.Wait()
 
 	target := b.processes[modelID]
+	// A request can arrive while the target is still tearing down — an explicit
+	// unload, or the tail of a ttl idle-stop, racing this swap. In that case the
+	// process is StateStopping (not yet StateStopped), so the restart below would
+	// be skipped and WaitReady would observe a dying process and return an error
+	// the caller sees as a 502. Wait for the stop to finish first (Stop is
+	// idempotent and blocks until StateStopped), then start it fresh so the
+	// request is served instead of failed.
+	if target.State() == process.StateStopping {
+		if err := target.Stop(timeout); err != nil {
+			b.logger.Warnf("%s: waiting for %s to finish stopping before restart: %v", b.name, modelID, err)
+		}
+	}
 	if target.State() == process.StateStopped {
 		go func() {
 			if err := target.Run(timeout); err != nil {
