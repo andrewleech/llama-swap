@@ -383,9 +383,14 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	// Build the canonical Config.Routing from the effective result. Both legacy
 	// and new-style configs converge here. The Matrix pointer is shared so
 	// ExpandedSets stays in one place.
-	if config.Matrix != nil {
+	switch {
+	case config.Matrix != nil:
 		config.Routing.Router.Use = "matrix"
-	} else {
+	case config.Routing.Router.Use == "vram":
+		// vram mode is driven by per-model resources + a live GPU probe; it uses
+		// neither groups nor matrix, so preserve the selection here rather than
+		// canonicalizing it away to "group".
+	default:
 		config.Routing.Router.Use = "group"
 	}
 	config.Routing.Router.Settings.Matrix = config.Matrix
