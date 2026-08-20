@@ -77,6 +77,26 @@ type Scheduler interface {
 	OnCancel(req HandlerReq)
 	// OnSwapDone handles a swap goroutine reporting completion.
 	OnSwapDone(ev SwapDone)
+	// OnWakeDone handles a wake goroutine reporting completion. On success,
+	// waiters are granted directly (the process was ProcessState=ready
+	// throughout the sleep cycle, so no further readiness wait is needed). On
+	// failure, the response depends on the process's CURRENT state (re-checked
+	// here, not assumed): if it has moved off StateReady (e.g. a sleep attempt
+	// itself failed and the TTL goroutine fell back to a real Stop), waiters
+	// are dispatched through the normal decision tree, which safely
+	// cold-restarts it. If it is STILL StateReady — the common real failure,
+	// since sleep/wake never change ProcessState, so this means the backend
+	// really is asleep (or wedged) and the /wake_up call itself failed —
+	// redispatching would hit the fast path and forward straight into the
+	// hang wake exists to prevent. That case errors the waiters immediately
+	// instead and leaves the model marked asleep so the next request retries
+	// the wake rather than looping within this one.
+	OnWakeDone(ev WakeDone)
+	// OnModelSleeping marks a model as asleep. Called from a
+	// shared.ModelSleepingEvent subscription, which fires BEFORE the sleep API
+	// call is issued (not after it completes) — see that event's doc comment
+	// for why this ordering matters.
+	OnModelSleeping(modelID string)
 	// OnServeDone handles a tracked ServeHTTP finishing (in-flight decrement).
 	OnServeDone(ev ServeDoneEvent)
 	// OnUnload reconciles scheduler state for an unload, stops the targeted
@@ -102,6 +122,10 @@ type Effects interface {
 	RunningModels() map[string]process.ProcessState
 	// StartSwap launches the swap goroutine for modelID, stopping evict first.
 	StartSwap(modelID string, evict []string)
+	// StartWake launches the wake goroutine for modelID, mirroring StartSwap:
+	// returns immediately, reports completion later via OnWakeDone. Must only
+	// be called for a model the scheduler already believes is asleep.
+	StartWake(modelID string)
 	// GrantError responds to a caller with an error.
 	GrantError(req HandlerReq, err error)
 	// GrantServe hands a caller the wrapped handler for modelID and reports
@@ -147,6 +171,13 @@ type HandlerResp struct {
 
 // SwapDone is reported by a swap goroutine when its target is ready (or failed).
 type SwapDone struct {
+	ModelID string
+	Err     error
+}
+
+// WakeDone is reported by a wake goroutine when its target has woken (or
+// failed to). Mirrors SwapDone.
+type WakeDone struct {
 	ModelID string
 	Err     error
 }

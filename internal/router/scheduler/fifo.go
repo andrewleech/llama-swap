@@ -23,6 +23,15 @@ type activeSwap struct {
 	waiters []HandlerReq
 }
 
+// activeWake tracks one in-flight wake and the callers waiting on it — the
+// wake equivalent of activeSwap. A model can only be woken, never evicted
+// while waking (waking implies it was never stopped), so this needs no evict
+// list.
+type activeWake struct {
+	modelID string
+	waiters []HandlerReq
+}
+
 // FIFO is the default scheduler. Requests are handled in a first-in, first-out order.
 // To reduce swapping requests for a model that is already running will be handled
 // immediately by the running process.
@@ -39,12 +48,14 @@ type FIFO struct {
 	cfg     config.FifoConfig
 	effects Effects
 
-	limits   map[string]int
-	active   map[string]*activeSwap
-	reserved map[string]int
-	inFlight map[string]int
-	lastUsed map[string]time.Time
-	queued   []HandlerReq
+	limits     map[string]int
+	active     map[string]*activeSwap
+	reserved   map[string]int
+	inFlight   map[string]int
+	lastUsed   map[string]time.Time
+	queued     []HandlerReq
+	asleep     map[string]bool
+	activeWake map[string]*activeWake
 }
 
 // eviction asks the planner which running models to evict so target can serve.
@@ -77,16 +88,18 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 	}
 
 	return &FIFO{
-		name:     name,
-		logger:   logger,
-		planner:  planner,
-		cfg:      cfg,
-		effects:  eff,
-		limits:   limits,
-		active:   make(map[string]*activeSwap),
-		reserved: make(map[string]int),
-		inFlight: make(map[string]int),
-		lastUsed: make(map[string]time.Time),
+		name:       name,
+		logger:     logger,
+		planner:    planner,
+		cfg:        cfg,
+		effects:    eff,
+		limits:     limits,
+		active:     make(map[string]*activeSwap),
+		reserved:   make(map[string]int),
+		inFlight:   make(map[string]int),
+		lastUsed:   make(map[string]time.Time),
+		asleep:     make(map[string]bool),
+		activeWake: make(map[string]*activeWake),
 	}
 }
 
@@ -98,16 +111,18 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 // The decision tree, in order:
 //
 //  1. Unknown model — respond with ErrModelNotFound and move on.
-//  2. A swap to the same model is already in flight — attach this waiter so
+//  2. Asleep — join or start a wake (see joinOrStartWake). Reported back via
+//     OnWakeDone, mirroring how a swap is reported via OnSwapDone.
+//  3. A swap to the same model is already in flight — attach this waiter so
 //     one swap serves all callers that asked for the same model.
-//  3. Fast path — the target process is already ready, the planner sees
+//  4. Fast path — the target process is already ready, the planner sees
 //     nothing to evict, and no in-flight swap is evicting it. Hand back its
 //     ServeHTTP immediately.
-//  4. Would collide with an in-flight swap (we'd stop their target, or they're
+//  5. Would collide with an in-flight swap (we'd stop their target, or they're
 //     stopping us) — park in the queue for OnSwapDone to drain.
-//  5. Would evict a process that is still handling requests — park in the
+//  6. Would evict a process that is still handling requests — park in the
 //     queue. OnServeDone will retry when the busy process drains.
-//  6. Otherwise — start a new swap. This may run in parallel with other active
+//  7. Otherwise — start a new swap. This may run in parallel with other active
 //     swaps when their evict sets don't intersect.
 func (s *FIFO) OnRequest(req HandlerReq) {
 	// (1) Unknown model.
@@ -122,7 +137,17 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 		return
 	}
 
-	// (2) Join an in-flight swap for the same model.
+	// (2) Sleeping — join or start a wake instead of falling through to the
+	// swap decision tree below. Checked before active-swap-join: a model
+	// can't be both asleep and mid-swap at once (sleep only applies to
+	// processes that stay ProcessState=ready throughout the cycle, which a
+	// swap target by definition is not).
+	if s.asleep[req.Model] {
+		s.joinOrStartWake(req)
+		return
+	}
+
+	// (3) Join an in-flight swap for the same model.
 	if sw, ok := s.active[req.Model]; ok {
 		s.logger.Debugf("%s: joining in-flight swap for model %s (%d waiters)", s.name, req.Model, len(sw.waiters)+1)
 		sw.waiters = append(sw.waiters, req)
@@ -139,30 +164,45 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 		return
 	}
 
-	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
+	// (4) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 		s.logger.Debugf("%s: fast-path serving model %s (already ready)", s.name, req.Model)
 		s.grantHandler(req, req.Model)
 		return
 	}
 
-	// (4) Collision with an in-flight swap — queue.
+	// (5) Collision with an in-flight swap — queue.
 	if collidesWith(req.Model, evict, s.active) {
 		s.logger.Debugf("%s: queuing request for model %s (collides with in-flight swap)", s.name, req.Model)
 		s.enqueue(req)
 		return
 	}
 
-	// (5) Would evict a busy process — queue until it drains.
+	// (6) Would evict a busy process — queue until it drains.
 	if conflictsWithInFlight(evict, s.inFlight) {
 		s.logger.Debugf("%s: queuing request for model %s (would evict in-flight process)", s.name, req.Model)
 		s.enqueue(req)
 		return
 	}
 
-	// (6) Start a new (possibly parallel) swap.
+	// (7) Start a new (possibly parallel) swap.
 	s.logger.Debugf("%s: starting swap for model %s, evicting %v", s.name, req.Model, evict)
 	s.startSwap(req, evict, running)
+}
+
+// joinOrStartWake attaches req to an in-flight wake for its model, or starts
+// a new one. Mirrors startSwap's join-or-start shape for activeSwap: this is
+// what coalesces N concurrent requests to a sleeping model into exactly one
+// wake call instead of N.
+func (s *FIFO) joinOrStartWake(req HandlerReq) {
+	if aw, ok := s.activeWake[req.Model]; ok {
+		s.logger.Debugf("%s: joining in-flight wake for model %s (%d waiters)", s.name, req.Model, len(aw.waiters)+1)
+		aw.waiters = append(aw.waiters, req)
+		return
+	}
+	s.logger.Debugf("%s: starting wake for model %s", s.name, req.Model)
+	s.activeWake[req.Model] = &activeWake{modelID: req.Model, waiters: []HandlerReq{req}}
+	s.effects.StartWake(req.Model)
 }
 
 // OnCancel removes a request whose client has disconnected from the queue and
@@ -201,6 +241,22 @@ func (s *FIFO) OnCancel(req HandlerReq) {
 		sw.waiters = filtered
 	}
 
+	// Prune from any active wake's waiters — same reasoning as active swaps
+	// above. The wake goroutine itself is left to finish; OnWakeDone will
+	// find a (possibly empty) waiter list and clean up normally.
+	for _, aw := range s.activeWake {
+		filtered := aw.waiters[:0]
+		for _, w := range aw.waiters {
+			if w.Respond == req.Respond {
+				removed = true
+				s.release(w.Model)
+				continue
+			}
+			filtered = append(filtered, w)
+		}
+		aw.waiters = filtered
+	}
+
 	if removed {
 		s.logger.Debugf("%s: cancelled request for model %s pruned from scheduler", s.name, req.Model)
 		broadcastQueuePositions(s.queued)
@@ -227,6 +283,72 @@ func (s *FIFO) OnSwapDone(ev SwapDone) {
 	}
 
 	s.drainQueue()
+}
+
+// OnWakeDone fans the result out to every waiter that joined this wake.
+//
+// On success, waiters are granted directly: ProcessState was "ready"
+// throughout the sleep cycle, so there is no further readiness wait, unlike
+// a swap target which must be waited on via WaitReady. asleep is cleared.
+//
+// On failure, the correct response depends on the process's CURRENT state,
+// re-checked here rather than assumed:
+//
+//   - State has moved off StateReady (e.g. the sleep call itself had failed
+//     earlier and the TTL goroutine fell back to a real Stop): the backend
+//     genuinely isn't running. asleep is cleared and waiters are re-queued —
+//     drainQueue's existing decision tree safely cold-restarts it.
+//
+//   - State is STILL StateReady. Sleep/wake never change ProcessState, so
+//     this is the common real failure: the backend really is asleep (or
+//     wedged) and the /wake_up call itself failed — timeout, network blip,
+//     engine stuck. Clearing asleep and redispatching here would hit the
+//     fast path (state==Ready, nothing to evict) and forward the request
+//     straight into the exact hang wake was added to prevent. Instead:
+//     error these waiters now — bounded time, no hang, matching a swap
+//     failure's own grantError convention — and leave asleep[modelID] set so
+//     the NEXT request tries a fresh wake rather than retrying in a loop
+//     within this one.
+func (s *FIFO) OnWakeDone(ev WakeDone) {
+	aw, ok := s.activeWake[ev.ModelID]
+	if !ok {
+		return
+	}
+	delete(s.activeWake, ev.ModelID)
+
+	if ev.Err != nil {
+		if state, ok := s.effects.ModelState(ev.ModelID); ok && state == process.StateReady {
+			s.logger.Warnf("%s: wake failed for model %s while still marked ready, erroring waiters (will retry wake on next request): %v", s.name, ev.ModelID, ev.Err)
+			for _, w := range aw.waiters {
+				s.grantError(w, ev.Err)
+			}
+			return
+		}
+		s.logger.Warnf("%s: wake failed for model %s, falling back to cold-restart path: %v", s.name, ev.ModelID, ev.Err)
+		delete(s.asleep, ev.ModelID)
+		for _, w := range aw.waiters {
+			s.enqueue(w)
+		}
+		s.drainQueue()
+		return
+	}
+
+	delete(s.asleep, ev.ModelID)
+	for _, w := range aw.waiters {
+		s.grantHandler(w, ev.ModelID)
+	}
+
+	s.drainQueue()
+}
+
+// OnModelSleeping marks modelID asleep. Called from a
+// shared.ModelSleepingEvent subscription; see that event's doc comment for
+// why it fires before the sleep call is issued rather than after it
+// completes — that ordering is what closes the race between "TTL goroutine
+// decides to sleep" and "backend has actually gone to sleep".
+func (s *FIFO) OnModelSleeping(modelID string) {
+	s.logger.Debugf("%s: model %s marked asleep", s.name, modelID)
+	s.asleep[modelID] = true
 }
 
 // OnServeDone decrements the per-model in-flight count and, when that drops to
@@ -295,6 +417,11 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 func (s *FIFO) OnShutdown(err error) {
 	for _, sw := range s.active {
 		for _, w := range sw.waiters {
+			s.grantError(w, err)
+		}
+	}
+	for _, aw := range s.activeWake {
+		for _, w := range aw.waiters {
 			s.grantError(w, err)
 		}
 	}
@@ -437,6 +564,19 @@ func (s *FIFO) drainQueue() {
 		state, ok := s.effects.ModelState(req.Model)
 		if !ok {
 			s.grantError(req, ErrModelNotFound)
+			continue
+		}
+		// A queued item's model was NOT asleep at the moment it was enqueued
+		// (OnRequest's asleep-check runs before enqueue is ever reached), but
+		// it can go to sleep while sitting in the queue: idle-TTL sleep is
+		// driven by process state alone, decoupled from the scheduler's queue
+		// contents. Re-check here — without this, a request queued for an
+		// unrelated collision could later hit the fast-path branch below
+		// against a now-sleeping backend and hang exactly the way a missing
+		// admission-time check would.
+		if s.asleep[req.Model] {
+			s.logger.Debugf("%s: queued request for model %s is now asleep, joining/starting wake", s.name, req.Model)
+			s.joinOrStartWake(req)
 			continue
 		}
 		if sw, ok := s.active[req.Model]; ok {

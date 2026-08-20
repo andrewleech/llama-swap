@@ -85,6 +85,14 @@ type ProcessCommand struct {
 
 	lastUse  atomic.Int64 // unix nano timestamp of last ServeHTTP completion
 	inflight atomic.Int64 // current in-flight ServeHTTP calls
+
+	// asleep tracks the TTL goroutine's own belief about sleep state,
+	// independent of the router's asleep map (a separate, scheduler-side
+	// piece of state — this one exists so the TTL loop itself knows not to
+	// attempt sleeping an already-sleeping process on every subsequent tick).
+	// Set true on a successful sleep; cleared by Wake — see Wake's comment
+	// for why it also touches lastUse.
+	asleep atomic.Bool
 }
 
 var _ Process = (*ProcessCommand)(nil)
@@ -265,7 +273,14 @@ func (p *ProcessCommand) run() {
 					runResp = req.respond
 
 					// Start TTL goroutine if configured — self-terminates
-					// when state leaves StateReady.
+					// when state leaves StateReady (the Stop path). The Sleep
+					// path does NOT terminate the goroutine: sleep never
+					// changes ProcessState, so the same process can wake,
+					// serve, go idle, and be put back to sleep repeatedly
+					// across its lifetime — the loop keeps polling and uses
+					// p.asleep to skip re-attempting sleep on an
+					// already-sleeping process, resuming real idle-tracking
+					// once Wake() clears it.
 					if p.config.UnloadAfter > 0 {
 						ttlDuration := time.Duration(p.config.UnloadAfter) * time.Second
 						go func() {
@@ -275,10 +290,39 @@ func (p *ProcessCommand) run() {
 								if p.State() != StateReady {
 									return
 								}
+								if p.asleep.Load() {
+									continue
+								}
 								if p.inflight.Load() != 0 {
 									continue
 								}
 								if time.Since(time.Unix(0, p.lastUse.Load())) > ttlDuration {
+									if p.config.Sleep {
+										// Mark-before-act: tell the scheduler this model
+										// is asleep BEFORE issuing the sleep call, not
+										// after. ProcessState stays "ready" throughout a
+										// sleep cycle (health checks keep passing), so a
+										// request racing this window would otherwise be
+										// admitted normally and forwarded into a hang.
+										// Emitting first means that race instead produces
+										// a redundant wake against an awake-or-mid-sleep
+										// backend, which is verified harmless. If the sleep
+										// call below then fails, the event is not undone —
+										// the next request's wake attempt will fail too
+										// (the backend was never asleep), and
+										// FIFO.OnWakeDone clears the asleep flag on that
+										// failure regardless of outcome, so this self-heals
+										// without needing a corrective event here.
+										p.proxyLogger.Infof("<%s> Sleeping model, TTL of %ds reached", p.id, p.config.UnloadAfter)
+										event.Emit(shared.ModelSleepingEvent{ProcessName: p.id})
+										if err := p.Sleep(p.parentCtx); err != nil {
+											p.proxyLogger.Warnf("<%s> sleep failed, stopping instead: %v", p.id, err)
+											p.Stop(time.Duration(p.config.UnloadTimeout) * time.Second)
+											return
+										}
+										p.asleep.Store(true)
+										continue
+									}
 									p.proxyLogger.Infof("<%s> Unloading model, TTL of %ds reached", p.id, p.config.UnloadAfter)
 									p.Stop(time.Duration(p.config.UnloadTimeout) * time.Second)
 									return
@@ -667,6 +711,26 @@ func (p *ProcessCommand) State() ProcessState {
 		return s
 	}
 	return StateStopped
+}
+
+func (p *ProcessCommand) Wake(ctx context.Context) error {
+	// Touch lastUse and clear asleep BEFORE the (possibly ~1-1.5s) HTTP call,
+	// not after. The TTL goroutine's ticker fires once a second regardless of
+	// what else is happening; if it landed mid-call with a stale lastUse and
+	// asleep already cleared, it could see "idle beyond ttlDuration" and
+	// attempt to sleep a process that is actively being woken for an
+	// in-flight request. Doing both up front closes that window: a tick
+	// landing here sees either asleep still true (skipped outright) or a
+	// freshly-touched lastUse (idle check fails), never both false and
+	// stale at once. Correct regardless of whether the wake call below
+	// ultimately succeeds — a request in flight is real activity either way.
+	p.lastUse.Store(time.Now().UnixNano())
+	p.asleep.Store(false)
+	return wakeModel(ctx, p.config.Proxy)
+}
+
+func (p *ProcessCommand) Sleep(ctx context.Context) error {
+	return sleepModel(ctx, p.config.Proxy)
 }
 
 func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -44,6 +44,23 @@ type Process interface {
 	// 503 response with a body indicating it is a llama-swap-error
 	ServeHTTP(http.ResponseWriter, *http.Request)
 
+	// Wake calls the backend's wake_up API against the process's own proxy
+	// URL. Safe to call on an already-awake backend (verified no-op) or one
+	// still mid-sleep (verified: the backend serializes sleep/wake internally,
+	// so this either resolves immediately or once the in-flight sleep
+	// completes — never corrupts state). Callers should only invoke this for
+	// a model config.Sleep opted into; calling it on a backend that never
+	// exposed the dev-mode sleep API will simply error.
+	Wake(ctx context.Context) error
+
+	// Sleep calls the backend's sleep (level 1) API against the process's own
+	// proxy URL. Does NOT change ProcessState — the process stays "ready"
+	// throughout (verified: /health and /v1/models both return 200 while
+	// asleep). Callers must pair a successful mark-before-act
+	// shared.ModelSleepingEvent emission with this call — see that event's
+	// doc comment for why the ordering matters.
+	Sleep(ctx context.Context) error
+
 	// Logger returns the monitor that captures this process's stdout/stderr.
 	Logger() *logmon.Monitor
 }

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/gpu"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
@@ -53,12 +55,15 @@ type baseRouter struct {
 	procCtx    context.Context
 	procCancel context.CancelFunc
 
-	handlerCh   chan scheduler.HandlerReq
-	cancelCh    chan scheduler.HandlerReq
-	shutdownCh  chan shutdownReq
-	unloadCh    chan unloadReq
-	swapDoneCh  chan scheduler.SwapDone
-	serveDoneCh chan scheduler.ServeDoneEvent
+	handlerCh             chan scheduler.HandlerReq
+	cancelCh              chan scheduler.HandlerReq
+	shutdownCh            chan shutdownReq
+	unloadCh              chan unloadReq
+	swapDoneCh            chan scheduler.SwapDone
+	wakeDoneCh            chan scheduler.WakeDone
+	sleepingCh            chan string
+	serveDoneCh           chan scheduler.ServeDoneEvent
+	unsubscribeSleepEvent context.CancelFunc
 
 	runDone chan struct{}
 
@@ -96,11 +101,28 @@ func newBaseRouter(
 		serveDoneCh: make(chan scheduler.ServeDoneEvent),
 		runDone:     make(chan struct{}),
 	}
+	b.wakeDoneCh = make(chan scheduler.WakeDone)
+	b.sleepingCh = make(chan string)
+
 	sched, err := scheduler.New(conf, name, logger, planner, b)
 	if err != nil {
 		return nil, err
 	}
 	b.schedule = sched
+
+	// Subscribe to ModelSleepingEvent so the FIFO scheduler learns a model is
+	// asleep before the sleep API call is issued, not after — see that
+	// event's doc comment. process_command.go emits it via event.Emit
+	// (fire-and-forget); we forward it onto sleepingCh so it's only ever
+	// consumed on the single run-loop goroutine, same as every other
+	// scheduler input.
+	b.unsubscribeSleepEvent = event.On(func(ev shared.ModelSleepingEvent) {
+		select {
+		case b.sleepingCh <- ev.ProcessName:
+		case <-b.shutdownCtx.Done():
+		}
+	})
+
 	return b, nil
 }
 
@@ -134,6 +156,14 @@ func (b *baseRouter) run() {
 
 		case ev := <-b.swapDoneCh:
 			b.schedule.OnSwapDone(ev)
+			b.notifyProcessed()
+
+		case ev := <-b.wakeDoneCh:
+			b.schedule.OnWakeDone(ev)
+			b.notifyProcessed()
+
+		case modelID := <-b.sleepingCh:
+			b.schedule.OnModelSleeping(modelID)
 			b.notifyProcessed()
 
 		case ev := <-b.serveDoneCh:
@@ -179,6 +209,14 @@ func (b *baseRouter) ModelState(modelID string) (process.ProcessState, bool) {
 // StartSwap implements scheduler.Effects, launching the swap goroutine.
 func (b *baseRouter) StartSwap(modelID string, evict []string) {
 	go b.doSwap(modelID, evict)
+}
+
+// StartWake implements scheduler.Effects, launching the wake goroutine.
+// Mirrors StartSwap exactly: returns immediately, reports completion later
+// via wakeDoneCh. This is what keeps a ~1-1.5s wake off the single run-loop
+// goroutine — see doWake.
+func (b *baseRouter) StartWake(modelID string) {
+	go b.doWake(modelID)
 }
 
 // GrantError implements scheduler.Effects.
@@ -242,6 +280,7 @@ func (b *baseRouter) trackedServe(modelID string, p process.Process) http.Handle
 
 func (b *baseRouter) doSwap(modelID string, toStop []string) {
 	timeout := b.healthCheckTimeout()
+	toStop = b.trySleepFirst(modelID, toStop)
 
 	var wg sync.WaitGroup
 	for _, mID := range toStop {
@@ -284,6 +323,126 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 	}
 }
 
+// trySleepFirst attempts the cheap thing before the existing exact algorithm:
+// sleep every sleep-capable model in toStop, re-probe live VRAM with the
+// same gpu.Prober the "vram" planner trusts, and if that alone covers the
+// swap target's declared demand, return only the non-sleep-capable subset —
+// the slept models turn out not to need stopping after all. If it's not
+// covered (or the target declared no Resources to check demand against, or
+// nothing in toStop is sleep-capable), falls back to the original toStop
+// list unchanged: everyone gets stopped, exactly as before this feature
+// existed.
+//
+// This is deliberately NOT a fixed-yield-fraction heuristic. An earlier
+// version of this design considered predicting how much a sleep would free
+// (e.g. "assume sleep frees ~40% of declared vramMiB") and skipping the
+// attempt when the deficit looked too large to close that way. That was
+// rejected: measured sleep yield (6484->4084 MiB, ~37%) is relative to a
+// model's ACTUAL awake footprint, not its DECLARED vramMiB, and those two
+// already differ by ~3.7x for a typical entry (declared reflects vLLM's
+// cold-start profiling requirement, not steady-state usage) — a fraction of
+// one is not a stable predictor of the other, and kvcached's elastic growth
+// means the ratio itself varies run to run. Measuring via a real re-probe
+// after the fact is simple, adds no new config, and is never wrong the way a
+// static heuristic can be. The accepted cost: for a deficit sleep can't
+// fully cover, this pays a ~1s sleep round-trip on top of the eventual stop
+// for models that get stopped anyway. That's a latency cost in an
+// already-slow path (eviction), not a correctness risk, and it degrades
+// gracefully to identical behaviour whenever nothing in toStop is
+// sleep-capable.
+func (b *baseRouter) trySleepFirst(modelID string, toStop []string) []string {
+	var sleepable, mustStop []string
+	for _, id := range toStop {
+		if mc, ok := b.config.Models[id]; ok && mc.Sleep {
+			sleepable = append(sleepable, id)
+		} else {
+			mustStop = append(mustStop, id)
+		}
+	}
+	if len(sleepable) == 0 {
+		return toStop
+	}
+
+	target, ok := b.config.Models[modelID]
+	if !ok || !target.Resources.Managed() {
+		// No declared demand to check a re-probe against — this router mode
+		// or this entry isn't doing vram-aware co-residency math, so there's
+		// nothing meaningful to compare a live probe to. Fall back to the
+		// original list unchanged.
+		return toStop
+	}
+
+	var wg sync.WaitGroup
+	for _, id := range sleepable {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			// Same mark-before-act ordering as the TTL idle path: tell the
+			// scheduler first, then attempt the sleep call.
+			event.Emit(shared.ModelSleepingEvent{ProcessName: id})
+			if p, ok := b.processes[id]; ok {
+				if err := p.Sleep(b.shutdownCtx); err != nil {
+					b.logger.Warnf("%s: sleep failed for %s during eviction, will stop instead: %v", b.name, id, err)
+				}
+			}
+		}(id)
+	}
+	wg.Wait()
+
+	prober := gpu.NewProber(0) // TTL 0: always a fresh read, never the planner's cached one
+	devs, err := prober.Probe()
+	if err != nil {
+		b.logger.Warnf("%s: live VRAM re-probe failed after sleeping evicted models, stopping all: %v", b.name, err)
+		return toStop
+	}
+
+	n := len(target.Resources.Devices)
+	demand := target.Resources.VRAMMiB / n
+	if target.Resources.VRAMMiB%n != 0 {
+		demand++
+	}
+	for _, d := range target.Resources.Devices {
+		dev, ok := devs[d]
+		if !ok || demand > dev.FreeMiB {
+			// Sleeping alone didn't clear it on at least one device — fall
+			// back to the original, full list. Stop() is safe to call on an
+			// already-sleeping process (verified: sleep state is orthogonal
+			// to process lifecycle), so no special-casing needed for the
+			// models we just put to sleep.
+			b.logger.Debugf("%s: sleep-first freed some memory but not enough for %s, stopping %v", b.name, modelID, toStop)
+			return toStop
+		}
+	}
+
+	b.logger.Infof("%s: sleeping %v was enough to fit %s, %v did not need stopping", b.name, sleepable, modelID, sleepable)
+	return mustStop
+}
+
+// doWake calls Wake on modelID's process and reports completion via
+// wakeDoneCh. Runs in its own goroutine, off the run loop — this is the
+// piece that keeps a ~1-1.5s wake from blocking every other model's
+// admission, swap, and serve-done handling for its duration. No readiness
+// wait is needed afterward: ProcessState stays "ready" throughout a sleep
+// cycle (verified: /health and /v1/models both return 200 while asleep), so
+// unlike doSwap there is nothing to wait on beyond the wake call itself.
+func (b *baseRouter) doWake(modelID string) {
+	target, ok := b.processes[modelID]
+	if !ok {
+		select {
+		case b.wakeDoneCh <- scheduler.WakeDone{ModelID: modelID, Err: fmt.Errorf("no process for model %s", modelID)}:
+		case <-b.shutdownCtx.Done():
+		}
+		return
+	}
+
+	err := target.Wake(b.shutdownCtx)
+
+	select {
+	case b.wakeDoneCh <- scheduler.WakeDone{ModelID: modelID, Err: err}:
+	case <-b.shutdownCtx.Done():
+	}
+}
+
 func (b *baseRouter) handleShutdown(req shutdownReq) {
 	shutdownErr := fmt.Errorf("%s is shutting down", b.name)
 
@@ -295,6 +454,10 @@ func (b *baseRouter) handleShutdown(req shutdownReq) {
 	// This does NOT touch processes: their lifetime is procCtx, cancelled
 	// only after the graceful Stop() calls below have reaped them.
 	b.shutdownFn()
+
+	if b.unsubscribeSleepEvent != nil {
+		b.unsubscribeSleepEvent()
+	}
 
 	b.schedule.OnShutdown(shutdownErr)
 

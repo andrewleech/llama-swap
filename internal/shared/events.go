@@ -7,6 +7,7 @@ const ConfigFileChangedEventID = 0x03
 const ActivityLogEventID = 0x05
 const ModelPreloadedEventID = 0x06
 const InFlightRequestsEventID = 0x07
+const ModelSleepingEventID = 0x08
 
 // ProcessStateChangeEvent is emitted whenever a process transitions between
 // lifecycle states. States are carried as strings so this package stays a leaf
@@ -54,6 +55,25 @@ type InFlightRequestsEvent struct {
 
 func (e InFlightRequestsEvent) Type() uint32 {
 	return InFlightRequestsEventID
+}
+
+// ModelSleepingEvent is emitted BEFORE the sleep API call is issued, not
+// after it completes — this is a mark-before-act ordering, not a completion
+// notification. It exists to close a race: ProcessState stays "ready"
+// throughout a sleep cycle (health checks keep passing), so a scheduler
+// tracking sleep state purely from process state would have a window,
+// between deciding to sleep and the backend actually going to sleep, where a
+// request could be admitted and forwarded to a backend that is mid-sleep or
+// about to sleep. Marking the scheduler's state first means a request
+// arriving in that window instead triggers a wake — verified to be a safe,
+// low-cost no-op against an awake or mid-sleep backend (see the sleep
+// package's race test) — rather than being forwarded into a hang.
+type ModelSleepingEvent struct {
+	ProcessName string
+}
+
+func (e ModelSleepingEvent) Type() uint32 {
+	return ModelSleepingEventID
 }
 
 type InflightRequestEntry struct {

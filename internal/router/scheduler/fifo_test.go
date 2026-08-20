@@ -60,6 +60,7 @@ type fakeEffects struct {
 	lastServeReq HandlerReq
 
 	starts []startRec
+	wakes  []string
 	grants []grantRec
 	stops  []stopRec
 }
@@ -89,6 +90,10 @@ func (f *fakeEffects) RunningModels() map[string]process.ProcessState {
 
 func (f *fakeEffects) StartSwap(modelID string, evict []string) {
 	f.starts = append(f.starts, startRec{model: modelID, evict: evict})
+}
+
+func (f *fakeEffects) StartWake(modelID string) {
+	f.wakes = append(f.wakes, modelID)
 }
 
 func (f *fakeEffects) GrantError(req HandlerReq, err error) {

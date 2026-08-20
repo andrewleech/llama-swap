@@ -130,6 +130,15 @@ type ModelConfig struct {
 	// Limit concurrency of HTTP requests to process
 	ConcurrencyLimit int `yaml:"concurrencyLimit"`
 
+	// Sleep opts a model into sleep-instead-of-stop: the TTL idle timer calls
+	// the backend's sleep API instead of killing the process, and an incoming
+	// request to a sleeping model triggers a wake instead of a cold restart.
+	// Only meaningful for backends that expose POST /sleep?level=1, POST
+	// /wake_up, and GET /is_sleeping (vLLM's dev-mode sleep API, requires
+	// VLLM_SERVER_DEV_MODE=1 + --enable-sleep-mode on the backend). Ignored by
+	// backends without those endpoints — such a model just never sleeps.
+	Sleep bool `yaml:"sleep"`
+
 	// Resources declares the model's GPU footprint, used by the "vram" router
 	// mode to decide whether the model can be co-resident with others or which
 	// least-recently-used models to evict to make room. Optional; a model with
@@ -196,6 +205,7 @@ func (m *ModelConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		Unlisted:         false,
 		UseModelName:     "",
 		ConcurrencyLimit: 0,
+		Sleep:            false,
 		Name:             "",
 		Description:      "",
 

@@ -54,10 +54,19 @@ type fakeProcess struct {
 	// stopStarted) before completing. Tests use this to prove that several
 	// Stop calls can be in flight simultaneously.
 	stopBlock chan struct{}
+	// wakeBlock, when non-nil, makes Wake receive from it (after signalling
+	// wakeStarted) before returning. Tests use this to pin a wake in flight
+	// long enough to prove multiple concurrent requests coalesce into it.
+	wakeBlock   chan struct{}
+	wakeStarted chan struct{} // closed on the first Wake call
 
 	runCalls     atomic.Int32
 	stopCalls    atomic.Int32
 	serveCalls   atomic.Int32
+	wakeCalls    atomic.Int32
+	sleepCalls   atomic.Int32
+	wakeErr      error
+	sleepErr     error
 	stopTimeouts []time.Duration
 
 	// onStop, when non-nil, is invoked at the start of every Stop call.
@@ -81,6 +90,7 @@ func newFakeProcess(id string) *fakeProcess {
 		runStarted:   make(chan struct{}),
 		stopStarted:  make(chan struct{}),
 		serveStarted: make(chan struct{}),
+		wakeStarted:  make(chan struct{}),
 	}
 }
 
@@ -192,6 +202,30 @@ func (f *fakeProcess) WaitReady(ctx context.Context) error {
 }
 
 func (f *fakeProcess) Logger() *logmon.Monitor { return logmon.NewWriter(io.Discard) }
+
+// wakeErr / sleepErr, when non-nil, make Wake / Sleep return that error
+// instead of succeeding. Tests set these directly before use (single
+// goroutine, no lock needed — matches how other fakeProcess test knobs like
+// onStop are set).
+func (f *fakeProcess) Wake(_ context.Context) error {
+	f.wakeCalls.Add(1)
+	f.mu.Lock()
+	select {
+	case <-f.wakeStarted:
+	default:
+		close(f.wakeStarted)
+	}
+	f.mu.Unlock()
+	if f.wakeBlock != nil {
+		<-f.wakeBlock
+	}
+	return f.wakeErr
+}
+
+func (f *fakeProcess) Sleep(_ context.Context) error {
+	f.sleepCalls.Add(1)
+	return f.sleepErr
+}
 
 func (f *fakeProcess) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	f.serveCalls.Add(1)
